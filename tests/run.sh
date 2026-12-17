@@ -80,6 +80,19 @@ check "--older-than keeps old project"      grep -q "old app" "$T/code/nmclean-r
 check "--min-size excludes small project"   bash -c "! grep -q fresh '$T/code/nmclean-review.txt'"
 teardown
 
+# --- --include-hidden ---
+setup
+"$NMCLEAN" ~/code --include-hidden >/dev/null 2>&1
+check "--include-hidden runs and finds hidden folders" grep -q '\.hidden' "$T/code/nmclean-review.txt"
+check "--include-hidden still skips .app bundles" bash -c "! grep -q Some.app '$T/code/nmclean-review.txt'"
+teardown
+
+# --- review file uses ~ paths ---
+setup
+"$NMCLEAN" ~/code >/dev/null 2>&1
+check "review file shows paths as ~/..." grep -q '^~/code/mid ' "$T/code/nmclean-review.txt"
+teardown
+
 # --- edit ---
 setup
 out="$("$NMCLEAN" ~/code --edit 2>/dev/null)"

@@ -4,6 +4,17 @@ All notable changes to nmClean are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-17
+
+### Fixed
+- `--include-hidden` crashed on the bash that ships with macOS (3.2).
+- When the home folder is reached through a symlink, the review file showed
+  full paths instead of `~/...`, so lines edited by hand could fail to match.
+  This also made the macOS CI job fail.
+
+### Added
+- Tests for `--include-hidden` and for `~` paths in the review file.
+
 ## [1.0.0] - 2026-12-17
 
 ### Added

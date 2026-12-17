@@ -20,4 +20,4 @@ shellcheck bin/nmclean install.sh tests/run.sh
 
 CI runs both on macOS and Ubuntu.
 
-If you change the version, update `VERSION` in `bin/nmclean` and add an entry to `CHANGELOG.md`.
+Releases are cut by the maintainer: see "Releasing" in the README.

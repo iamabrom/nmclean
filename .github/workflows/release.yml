@@ -1,0 +1,53 @@
+name: Release
+
+# Runs when you push a version tag, e.g.:
+#   git tag v1.0.2 && git push --tags
+#
+# 1. Creates a GitHub Release with notes generated from the commits.
+# 2. Updates the formula in iamabrom/homebrew-tap to the new version
+#    (URL and sha256), so `brew upgrade nmclean` picks it up.
+#
+# Needs a repository secret HOMEBREW_TAP_TOKEN: a fine-grained personal
+# access token for iamabrom/homebrew-tap with "Contents" and "Pull requests"
+# set to read and write.
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches VERSION in bin/nmclean
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          script="$(sed -n 's/^VERSION="\(.*\)"/\1/p' bin/nmclean)"
+          echo "tag=$tag script=$script"
+          [ "$tag" = "$script" ] || { echo "::error::Tag v$tag doesn't match VERSION=\"$script\" in bin/nmclean"; exit 1; }
+
+  github-release:
+    needs: check-version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes
+
+  homebrew:
+    needs: check-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bump formula in iamabrom/homebrew-tap
+        uses: mislav/bump-homebrew-formula-action@v3
+        with:
+          formula-name: nmclean
+          homebrew-tap: iamabrom/homebrew-tap
+          base-branch: main
+          download-url: https://github.com/iamabrom/nmclean/archive/refs/tags/${{ github.ref_name }}.tar.gz
+        env:
+          COMMITTER_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

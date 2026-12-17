@@ -35,13 +35,21 @@ Tools like [npkill](https://github.com/voidcosmos/npkill) are great for quick, i
 
 ## Install
 
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install iamabrom/tap/nmclean
+```
+
+Or with the install script:
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/iamabrom/nmclean/main/install.sh | bash
 ```
 
-Or clone the repo and run `./install.sh`. Both install to `~/.local/bin/nmclean`. To install somewhere else, pass the folder: `./install.sh /usr/local/bin`.
+Or clone the repo and run `./install.sh`. The script and the clone both install to `~/.local/bin/nmclean`. To install somewhere else, pass the folder: `./install.sh /usr/local/bin`.
 
-To uninstall: `./install.sh --uninstall`
+To uninstall: `brew uninstall nmclean`, or `./install.sh --uninstall` if you used the script.
 
 ## Usage
 
@@ -117,6 +125,13 @@ shellcheck bin/nmclean install.sh tests/run.sh
 ```
 
 CI runs ShellCheck and the tests on macOS and Ubuntu for every push. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Releasing
+
+1. Bump `VERSION` in `bin/nmclean` and add an entry to `CHANGELOG.md`. Commit and push.
+2. Tag the release: `git tag v1.2.3 && git push --tags`
+
+The release workflow checks that the tag matches `VERSION`, creates the GitHub Release and updates the Homebrew formula.
 
 ## License
 

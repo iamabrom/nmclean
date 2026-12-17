@@ -1,0 +1,397 @@
+#!/usr/bin/env bash
+#
+# nmClean: find node_modules folders, review them in a plain text file,
+# then delete exactly what's left in that file.
+#
+# Works with the stock macOS bash (3.2) and with Linux.
+# https://github.com/iamabrom/nmclean  ·  MIT License
+
+set -uo pipefail
+
+VERSION="1.0.0"
+
+# ---------- defaults ----------
+ROOT="$HOME"
+REVIEW_FILE="${NMCLEAN_FILE:-}"
+MODE="report"
+OLDER_DAYS=0
+MIN_MB=0
+TOP=25
+ASSUME_YES=0
+INCLUDE_HIDDEN=0
+
+usage() {
+  cat <<EOF
+nmClean $VERSION: find node_modules folders, review them, then delete them.
+
+USAGE
+  nmclean [ROOT] [options]            scan, print a report, write the review file
+  nmclean [ROOT] [options] --edit     open the review file (scans first if needed)
+  nmclean [ROOT] [options] --delete   delete every folder still listed in the file
+
+ROOT defaults to your home folder.
+
+OPTIONS
+  -o, --older-than DAYS   only projects untouched for at least DAYS days
+  -m, --min-size MB       only node_modules of at least MB megabytes
+  -n, --top N             rows to print in the terminal report (default 25, 0 = all)
+  -e, --edit              open the review file in your editor
+  -d, -delete, --delete   delete what the review file lists
+  -y, --yes               skip the "type yes" confirmation when deleting
+  -f, --file PATH         review file location (default: ROOT/nmclean-review.txt)
+      --include-hidden    also scan hidden folders (.nvm, .vscode, ...), which
+                          are normally skipped because they hold global tools
+  -v, --version           print the version
+  -h, --help              show this help
+
+WORKFLOW
+  1. nmclean ~/code --older-than 90
+  2. nmclean ~/code --older-than 90 --edit
+     Put # in front of any project you want to keep, then save.
+  3. nmclean ~/code --older-than 90 --delete
+
+--delete never scans again: it deletes exactly what's left in the file.
+It stops without deleting anything if the settings differ from the ones
+used to build the file, or if any line in the file looks wrong.
+EOF
+}
+
+die() { echo "nmclean: $*" >&2; exit 1; }
+is_int() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+# ---------- args ----------
+ROOT_SET=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -v|--version) echo "nmClean $VERSION"; exit 0 ;;
+    -d|-delete|--delete) MODE="delete" ;;
+    -e|-edit|--edit) MODE="edit" ;;
+    -y|--yes) ASSUME_YES=1 ;;
+    --include-hidden) INCLUDE_HIDDEN=1 ;;
+    -o|--older-than) shift; is_int "${1:-}" || die "--older-than needs a number of days"; OLDER_DAYS="$1" ;;
+    -m|--min-size)   shift; is_int "${1:-}" || die "--min-size needs a number of MB"; MIN_MB="$1" ;;
+    -n|--top)        shift; is_int "${1:-}" || die "--top needs a number"; TOP="$1" ;;
+    -f|--file)       shift; [ -n "${1:-}" ] || die "--file needs a path"; REVIEW_FILE="$1" ;;
+    -*) die "unknown option: $1 (try --help)" ;;
+    *)
+      [ "$ROOT_SET" -eq 1 ] && die "only one ROOT folder allowed"
+      ROOT="$1"; ROOT_SET=1 ;;
+  esac
+  shift
+done
+
+[ -d "$ROOT" ] || die "not a folder: $ROOT"
+ROOT="$(cd "$ROOT" && pwd -P)"
+[ -n "$REVIEW_FILE" ] || REVIEW_FILE="$ROOT/nmclean-review.txt"
+
+# Settings of this run, stored in the file so --delete can check them.
+SIGNATURE="root=$ROOT older=$OLDER_DAYS min=$MIN_MB hidden=$INCLUDE_HIDDEN"
+
+# ---------- helpers ----------
+if stat --version >/dev/null 2>&1; then
+  mtime() { stat -c %Y "$1" 2>/dev/null; }   # GNU (Linux)
+else
+  mtime() { stat -f %m "$1" 2>/dev/null; }   # BSD (macOS)
+fi
+
+human() {  # KB -> "1.2 GB" / "340 MB" / "12 KB"
+  awk -v k="$1" 'BEGIN {
+    if (k >= 1048576) printf "%.1f GB", k/1048576;
+    else if (k >= 1024) printf "%.0f MB", k/1024;
+    else printf "%d KB", k }'
+}
+
+to_kb() {  # "1.2" "GB" -> KB (approximate, for totals only)
+  awk -v n="$1" -v u="$2" 'BEGIN {
+    m = (u=="GB") ? 1048576 : (u=="MB") ? 1024 : 1; printf "%d", n*m }'
+}
+
+pretty_path() {  # show $HOME as ~
+  case "$1" in
+    "$HOME") printf '~' ;;
+    "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+expand_path() {  # ~ back to $HOME
+  # shellcheck disable=SC2088  # matching a literal ~ on purpose
+  case "$1" in
+    "~") printf '%s' "$HOME" ;;
+    "~/"*) printf '%s%s' "$HOME" "${1#\~}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+same_cmd() {  # the command line that reproduces these settings
+  local cmd="nmclean"
+  [ "$ROOT" != "$HOME" ] && cmd="$cmd $(pretty_path "$ROOT")"
+  [ "$OLDER_DAYS" -gt 0 ] && cmd="$cmd --older-than $OLDER_DAYS"
+  [ "$MIN_MB" -gt 0 ] && cmd="$cmd --min-size $MIN_MB"
+  [ "$INCLUDE_HIDDEN" -eq 1 ] && cmd="$cmd --include-hidden"
+  [ -n "${NMCLEAN_FILE:-}" ] || [ "$REVIEW_FILE" = "$ROOT/nmclean-review.txt" ] \
+    || cmd="$cmd --file $(pretty_path "$REVIEW_FILE")"
+  printf '%s' "$cmd"
+}
+
+# One line of the review file:  PROJECT | SIZE | UNTOUCHED | LOCK
+# Parsed from the right, so a project path may contain anything.
+LINE_RE='^(.*[^ ]) *\| *([0-9]+(\.[0-9]+)?) (KB|MB|GB) *\| *([0-9]+) days *\| *(npm|yarn|pnpm|bun|none) *$'
+
+# ---------- report ----------
+TMPF=""
+cleanup() { [ -n "$TMPF" ] && rm -f "$TMPF" "$TMPF.sorted"; }
+trap cleanup EXIT
+
+do_report() {
+  local now found=0
+  now=$(date +%s)
+  TMPF="$(mktemp -t nmclean.XXXXXX)" || die "could not create temp file"
+
+  echo "Scanning $(pretty_path "$ROOT") for node_modules ..." >&2
+
+  # Folders never descended into:
+  #  - nested node_modules (we stop at the first one)
+  #  - .app bundles (Electron apps ship node_modules; deleting breaks the app)
+  #  - system and library locations, global installs
+  #  - hidden folders, unless --include-hidden (.nvm, .npm, .vscode/extensions,
+  #    .cursor, .volta ... hold global packages and editor extensions)
+  local hidden_expr=()
+  if [ "$INCLUDE_HIDDEN" -eq 0 ]; then
+    hidden_expr=( -o \( -name '.*' ! -path "$ROOT" \) )
+  fi
+
+  while IFS= read -r dir; do
+    found=$((found + 1))
+    printf '\r  found %d ...' "$found" >&2
+
+    local project size_kb ref ts t age lock
+    project="$(dirname "$dir")"
+    size_kb=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
+    [ -n "$size_kb" ] || continue
+
+    # "Untouched" = days since newest of package.json / lockfile, else the folder.
+    ts=0
+    for ref in package.json package-lock.json yarn.lock pnpm-lock.yaml bun.lockb bun.lock; do
+      if [ -e "$project/$ref" ]; then
+        t=$(mtime "$project/$ref"); [ -n "$t" ] && [ "$t" -gt "$ts" ] && ts=$t
+      fi
+    done
+    [ "$ts" -eq 0 ] && ts=$(mtime "$project")
+    age=$(( (now - ${ts:-$now}) / 86400 ))
+
+    lock="none"
+    [ -e "$project/package-lock.json" ] && lock="npm"
+    [ -e "$project/yarn.lock" ]         && lock="yarn"
+    [ -e "$project/pnpm-lock.yaml" ]    && lock="pnpm"
+    { [ -e "$project/bun.lockb" ] || [ -e "$project/bun.lock" ]; } && lock="bun"
+
+    [ "$age" -lt "$OLDER_DAYS" ] && continue
+    [ "$size_kb" -lt $((MIN_MB * 1024)) ] && continue
+
+    printf '%s\t%s\t%s\t%s\n' "$size_kb" "$age" "$lock" "$(pretty_path "$project")" >> "$TMPF"
+  done < <(
+    find "$ROOT" \
+      \( -path /System -o -path /Library -o -path /Applications -o -path /private \
+         -o -path /usr -o -path /opt -o -path /Volumes -o -path /dev -o -path /cores \
+         -o -path "$HOME/Library" -o -path "$HOME/.Trash" \
+         -o -name '*.app' "${hidden_expr[@]}" \) -prune \
+      -o -type d -name node_modules -prune -print 2>/dev/null
+  )
+  printf '\r%*s\r' 30 '' >&2
+
+  sort -t "$(printf '\t')" -k1,1nr "$TMPF" > "$TMPF.sorted"
+
+  local count total
+  count=$(wc -l < "$TMPF.sorted" | tr -d ' ')
+  if [ "$count" -eq 0 ]; then
+    echo "No node_modules folders matched."
+    rm -f "$REVIEW_FILE"
+    return
+  fi
+  total=$(awk -F'\t' '{s+=$1} END {print s+0}' "$TMPF.sorted")
+
+  # ----- write the review file -----
+  {
+    echo "# nmClean review file"
+    echo "# Created $(date '+%Y-%m-%d %H:%M'): $count folders, $(human "$total")"
+    echo "#"
+    echo "# Every project listed below will have its node_modules folder DELETED"
+    echo "# when you run:"
+    echo "#     $(same_cmd) --delete"
+    echo "#"
+    echo "# To KEEP a project, put # at the start of its line (or delete the line)."
+    echo "# Don't change the columns: if any line looks wrong, nmclean stops"
+    echo "# without deleting anything."
+    echo "#"
+    echo "# settings: $SIGNATURE"
+    echo "#"
+    awk -F'\t' '
+      function h(k) { if (k>=1048576) return sprintf("%.1f GB", k/1048576);
+                      if (k>=1024) return sprintf("%.0f MB", k/1024); return sprintf("%d KB", k) }
+      { kb[NR]=$1; age[NR]=$2; lock[NR]=$3; p[NR]=$4; if (length($4) > w) w = length($4) }
+      END {
+        if (w < 7) w = 7
+        printf "# %-*s | %8s | %10s | %s\n", w-2, "PROJECT", "SIZE", "UNTOUCHED", "LOCK"
+        for (i = 1; i <= NR; i++)
+          printf "%-*s | %8s | %5d days | %s\n", w, p[i], h(kb[i]), age[i], lock[i]
+      }' "$TMPF.sorted"
+  } > "$REVIEW_FILE"
+
+  # ----- terminal report -----
+  echo
+  printf '%9s  %9s  %-5s  %s\n' "SIZE" "UNTOUCHED" "LOCK" "PROJECT"
+  printf '%9s  %9s  %-5s  %s\n' "----" "---------" "----" "-------"
+  local shown=0 kb age lock path
+  while IFS="$(printf '\t')" read -r kb age lock path; do
+    if [ "$TOP" -gt 0 ] && [ "$shown" -ge "$TOP" ]; then break; fi
+    printf '%9s  %8sd  %-5s  %s\n' "$(human "$kb")" "$age" "$lock" "$path"
+    shown=$((shown + 1))
+  done < "$TMPF.sorted"
+  [ "$shown" -lt "$count" ] && echo "   ... $((count - shown)) more in the review file (or use --top 0)"
+
+  echo
+  echo "SUMMARY"
+  awk -F'\t' '
+    function h(k) { if (k>=1048576) return sprintf("%.1f GB", k/1048576);
+                    if (k>=1024) return sprintf("%.0f MB", k/1024); return sprintf("%d KB", k) }
+    { n++; s+=$1
+      if ($2 >= 365) { a++; as+=$1 } else if ($2 >= 90) { b++; bs+=$1 } else { c++; cs+=$1 }
+      if ($3 == "none") nl++ }
+    END {
+      printf "  %-28s %5d folders  %9s\n", "Total", n, h(s+0)
+      printf "  %-28s %5d folders  %9s\n", "Untouched 1 year or more", a, h(as+0)
+      printf "  %-28s %5d folders  %9s\n", "Untouched 90 to 364 days", b, h(bs+0)
+      printf "  %-28s %5d folders  %9s\n", "Touched in the last 90 days", c, h(cs+0)
+      if (nl > 0)
+        printf "\n  Note: %d project(s) have no lockfile (LOCK = none). npm install\n  may pull newer versions there than you had before.\n", nl
+    }' "$TMPF.sorted"
+
+  echo
+  echo "Review file: $(pretty_path "$REVIEW_FILE")"
+  echo "  Put # in front of any project you want to keep. To open it:"
+  echo "    $(same_cmd) --edit"
+  echo "  Then delete everything still listed:"
+  echo "    $(same_cmd) --delete"
+}
+
+# ---------- edit ----------
+open_in_editor() {
+  local f="$1"
+  if [ -n "${VISUAL:-}" ]; then $VISUAL "$f"
+  elif [ -n "${EDITOR:-}" ]; then $EDITOR "$f"
+  elif command -v code >/dev/null 2>&1; then code "$f"
+  elif [ "$(uname)" = "Darwin" ]; then open -t "$f"
+  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$f"
+  else echo "Open this file in any text editor: $f"
+  fi
+}
+
+do_edit() {
+  if [ ! -f "$REVIEW_FILE" ]; then
+    echo "No review file yet, scanning first."
+    do_report
+    [ -f "$REVIEW_FILE" ] || exit 0
+  else
+    local sig
+    sig=$(sed -n 's/^# settings: //p' "$REVIEW_FILE")
+    if [ "$sig" != "$SIGNATURE" ]; then
+      echo "The review file was built with different settings, scanning again."
+      do_report
+      [ -f "$REVIEW_FILE" ] || exit 0
+    fi
+  fi
+  open_in_editor "$REVIEW_FILE"
+}
+
+# ---------- delete ----------
+do_delete() {
+  [ -f "$REVIEW_FILE" ] || die "no review file at $(pretty_path "$REVIEW_FILE"). Run without --delete first."
+
+  local sig created
+  sig=$(sed -n 's/^# settings: //p' "$REVIEW_FILE")
+  created=$(sed -n 's/^# Created \([^:]*:[0-9]*\).*/\1/p' "$REVIEW_FILE")
+  if [ "$sig" != "$SIGNATURE" ]; then
+    echo "nmclean: the review file was built with different settings:" >&2
+    echo "  file:     ${sig:-(settings line missing)}" >&2
+    echo "  this run: $SIGNATURE" >&2
+    die "use the same settings as the report, or run the report again."
+  fi
+
+  # Pass 1: read and check every line before touching anything.
+  local lineno=0 bad=0 count=0 total=0 kept=0 line
+  local paths="" sizes=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    case "$line" in
+      '#'*)
+        local stripped="${line#\#}"; stripped="${stripped# }"
+        [[ "$stripped" =~ $LINE_RE ]] && kept=$((kept + 1))
+        continue ;;
+      *[![:space:]]*) ;;
+      *) continue ;;
+    esac
+    if [[ "$line" =~ $LINE_RE ]]; then
+      local project kb
+      project="$(expand_path "${BASH_REMATCH[1]}")"
+      kb=$(to_kb "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}")
+      paths="$paths$project/node_modules"$'\n'
+      sizes="$sizes$kb"$'\n'
+      count=$((count + 1)); total=$((total + kb))
+    else
+      echo "  line $lineno doesn't look right: $line" >&2
+      bad=$((bad + 1))
+    fi
+  done < "$REVIEW_FILE"
+
+  [ "$bad" -eq 0 ] || die "$bad line(s) couldn't be read. Fix or comment them out (#). Nothing was deleted."
+  [ "$count" -gt 0 ] || die "no projects left in the review file, nothing to delete."
+
+  echo "Review file from $created: $count node_modules folders to delete, about $(human "$total")."
+  [ "$kept" -gt 0 ] && echo "($kept commented-out project(s) will be kept.)"
+  if [ "$ASSUME_YES" -eq 0 ]; then
+    printf "Delete them permanently? Type 'yes' to continue: "
+    local answer; read -r answer < /dev/tty
+    [ "$answer" = "yes" ] || { echo "Cancelled. Nothing deleted."; exit 0; }
+  fi
+
+  # Pass 2: delete.
+  local deleted=0 freed=0 skipped=0 path kb log=""
+  while IFS= read -r path && IFS= read -r kb <&3; do
+    [ -n "$path" ] || continue
+    if [ -L "$path" ] || [ ! -d "$path" ]; then
+      echo "  skip (no longer there): $(pretty_path "$(dirname "$path")")"
+      log="$log# skipped (not found): $(pretty_path "$(dirname "$path")")"$'\n'
+      skipped=$((skipped + 1)); continue
+    fi
+    if rm -rf -- "$path"; then
+      deleted=$((deleted + 1)); freed=$((freed + kb))
+      printf '  deleted %9s  %s\n' "$(human "$kb")" "$(pretty_path "$(dirname "$path")")"
+    else
+      echo "  FAILED: $(pretty_path "$path")"
+      log="$log# FAILED: $(pretty_path "$path")"$'\n'
+      skipped=$((skipped + 1))
+    fi
+  done < <(printf '%s' "$paths") 3< <(printf '%s' "$sizes")
+
+  # Keep a record next to the review file.
+  local record
+  record="$(dirname "$REVIEW_FILE")/nmclean-deleted-$(date '+%Y-%m-%d-%H%M').txt"
+  {
+    echo "# nmClean: deleted $deleted folders on $(date '+%Y-%m-%d %H:%M'), freed about $(human "$freed")."
+    printf '%s' "$log"
+    echo "#"
+    cat "$REVIEW_FILE"
+  } > "$record" && rm -f "$REVIEW_FILE"
+
+  echo
+  echo "Deleted $deleted folders, freed about $(human "$freed"). Skipped $skipped."
+  echo "Record saved to $(pretty_path "$record")"
+}
+
+case "$MODE" in
+  delete) do_delete ;;
+  edit)   do_edit ;;
+  *)      do_report ;;
+esac

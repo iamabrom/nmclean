@@ -8,7 +8,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.1"
+VERSION="1.0.2"
 
 # ---------- defaults ----------
 ROOT="$HOME"
@@ -18,6 +18,7 @@ OLDER_DAYS=0
 MIN_MB=0
 TOP=25
 ASSUME_YES=0
+PERMANENT=0
 INCLUDE_HIDDEN=0
 
 usage() {
@@ -27,7 +28,8 @@ nmClean $VERSION: find node_modules folders, review them, then delete them.
 USAGE
   nmclean [ROOT] [options]            scan, print a report, write the review file
   nmclean [ROOT] [options] --edit     open the review file (scans first if needed)
-  nmclean [ROOT] [options] --delete   delete every folder still listed in the file
+  nmclean [ROOT] [options] --delete   move every folder still listed in the file
+                                      to the Trash
 
 ROOT defaults to your home folder.
 
@@ -36,7 +38,9 @@ OPTIONS
   -m, --min-size MB       only node_modules of at least MB megabytes
   -n, --top N             rows to print in the terminal report (default 25, 0 = all)
   -e, --edit              open the review file in your editor
-  -d, -delete, --delete   delete what the review file lists
+  -d, -delete, --delete   move what the review file lists to the Trash
+      --permanent         with --delete: delete permanently instead of using
+                          the Trash (frees the space right away, no undo)
   -y, --yes               skip the "type yes" confirmation when deleting
   -f, --file PATH         review file location (default: ROOT/nmclean-review.txt)
       --include-hidden    also scan hidden folders (.nvm, .vscode, ...), which
@@ -53,6 +57,9 @@ WORKFLOW
 --delete never scans again: it deletes exactly what's left in the file.
 It stops without deleting anything if the settings differ from the ones
 used to build the file, or if any line in the file looks wrong.
+
+Folders go to the Trash, so you can put them back. The disk space is
+freed only when you empty the Trash. Use --permanent to skip the Trash.
 EOF
 }
 
@@ -68,6 +75,7 @@ while [ $# -gt 0 ]; do
     -d|-delete|--delete) MODE="delete" ;;
     -e|-edit|--edit) MODE="edit" ;;
     -y|--yes) ASSUME_YES=1 ;;
+    --permanent) PERMANENT=1 ;;
     --include-hidden) INCLUDE_HIDDEN=1 ;;
     -o|--older-than) shift; is_int "${1:-}" || die "--older-than needs a number of days"; OLDER_DAYS="$1" ;;
     -m|--min-size)   shift; is_int "${1:-}" || die "--min-size needs a number of MB"; MIN_MB="$1" ;;
@@ -81,6 +89,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+[ "$PERMANENT" -eq 1 ] && [ "$MODE" != "delete" ] && die "--permanent only works together with --delete"
 [ -d "$ROOT" ] || die "not a folder: $ROOT"
 ROOT="$(cd "$ROOT" && pwd -P)"
 # Real path of $HOME, so ~ works even when home is reached through a
@@ -310,6 +319,29 @@ do_edit() {
 }
 
 # ---------- delete ----------
+# Find a command that moves files to the Trash: `trash` (built into macOS 14+,
+# or `brew install trash`), `gio trash` (most Linux desktops) or `trash-put`
+# (trash-cli). Sets TRASH_CMD as a word list; returns 1 if there is none.
+find_trash_cmd() {
+  if command -v trash >/dev/null 2>&1; then TRASH_CMD="trash"
+  elif command -v gio >/dev/null 2>&1; then TRASH_CMD="gio trash"
+  elif command -v trash-put >/dev/null 2>&1; then TRASH_CMD="trash-put"
+  else return 1
+  fi
+}
+
+# Remove one node_modules folder, to the Trash or permanently. Success means
+# the folder is really gone: trash tools differ in how they report errors.
+remove_folder() {
+  if [ "$PERMANENT" -eq 1 ]; then
+    rm -rf -- "$1"
+  else
+    # shellcheck disable=SC2086  # TRASH_CMD is a command plus subcommand
+    $TRASH_CMD "$1" >/dev/null 2>&1
+  fi
+  [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
 do_delete() {
   [ -f "$REVIEW_FILE" ] || die "no review file at $(pretty_path "$REVIEW_FILE"). Run without --delete first."
 
@@ -352,10 +384,17 @@ do_delete() {
   [ "$bad" -eq 0 ] || die "$bad line(s) couldn't be read. Fix or comment them out (#). Nothing was deleted."
   [ "$count" -gt 0 ] || die "no projects left in the review file, nothing to delete."
 
+  local verb="moved to the Trash" question="Move them to the Trash?"
+  if [ "$PERMANENT" -eq 1 ]; then
+    verb="deleted"; question="Delete them permanently? This can't be undone."
+  else
+    find_trash_cmd || die "no Trash command found (looked for trash, gio and trash-put). Install one, or use --permanent to delete without the Trash. Nothing was deleted."
+  fi
+
   echo "Review file from $created: $count node_modules folders to delete, about $(human "$total")."
   [ "$kept" -gt 0 ] && echo "($kept commented-out project(s) will be kept.)"
   if [ "$ASSUME_YES" -eq 0 ]; then
-    printf "Delete them permanently? Type 'yes' to continue: "
+    printf "%s Type 'yes' to continue: " "$question"
     local answer; read -r answer < /dev/tty
     [ "$answer" = "yes" ] || { echo "Cancelled. Nothing deleted."; exit 0; }
   fi
@@ -369,9 +408,9 @@ do_delete() {
       log="$log# skipped (not found): $(pretty_path "$(dirname "$path")")"$'\n'
       skipped=$((skipped + 1)); continue
     fi
-    if rm -rf -- "$path"; then
+    if remove_folder "$path"; then
       deleted=$((deleted + 1)); freed=$((freed + kb))
-      printf '  deleted %9s  %s\n' "$(human "$kb")" "$(pretty_path "$(dirname "$path")")"
+      printf '  %s %9s  %s\n' "$([ "$PERMANENT" -eq 1 ] && echo deleted || echo trashed)" "$(human "$kb")" "$(pretty_path "$(dirname "$path")")"
     else
       echo "  FAILED: $(pretty_path "$path")"
       log="$log# FAILED: $(pretty_path "$path")"$'\n'
@@ -383,14 +422,19 @@ do_delete() {
   local record
   record="$(dirname "$REVIEW_FILE")/nmclean-deleted-$(date '+%Y-%m-%d-%H%M').txt"
   {
-    echo "# nmClean: deleted $deleted folders on $(date '+%Y-%m-%d %H:%M'), freed about $(human "$freed")."
+    echo "# nmClean: $verb $deleted folders on $(date '+%Y-%m-%d %H:%M'), about $(human "$freed")."
     printf '%s' "$log"
     echo "#"
     cat "$REVIEW_FILE"
   } > "$record" && rm -f "$REVIEW_FILE"
 
   echo
-  echo "Deleted $deleted folders, freed about $(human "$freed"). Skipped $skipped."
+  if [ "$PERMANENT" -eq 1 ]; then
+    echo "Deleted $deleted folders, freed about $(human "$freed"). Skipped $skipped."
+  else
+    echo "Moved $deleted folders to the Trash, about $(human "$freed"). Skipped $skipped."
+    [ "$deleted" -gt 0 ] && echo "Empty the Trash to free the space. Until then you can put any of them back."
+  fi
   echo "Record saved to $(pretty_path "$record")"
 }
 

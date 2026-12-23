@@ -30,6 +30,7 @@ Tools like [npkill](https://github.com/voidcosmos/npkill) are great for quick, i
 - **Review, then delete.** The scan writes a review file. You go through it in your own editor at your own pace and put `#` in front of anything you want to keep.
 - **It deletes exactly what you reviewed.** `--delete` doesn't scan again. It works from the file, so nothing new sneaks in between review and delete.
 - **It stops if something looks wrong.** If the file was built with different settings, or any line can't be read, nmClean stops before deleting anything.
+- **It uses the Trash.** Folders go to the Trash, so you can put any of them back. Empty the Trash to free the space, or use `--permanent` to skip it.
 - **It keeps a record.** After deleting, the review file becomes `nmclean-deleted-<date>.txt`, a list of what was removed.
 - **No dependencies.** It's a single bash script. It runs on the bash that ships with macOS (3.2) and on Linux.
 
@@ -56,7 +57,7 @@ To uninstall: `brew uninstall nmclean`, or `./install.sh --uninstall` if you use
 ```bash
 nmclean ~/code --older-than 90           # 1. scan and report (nothing is deleted)
 nmclean ~/code --older-than 90 --edit    # 2. open the review file, # out projects to keep
-nmclean ~/code --older-than 90 --delete  # 3. delete what's still listed
+nmclean ~/code --older-than 90 --delete  # 3. move what's still listed to the Trash
 ```
 
 Use the same folder and options for all three steps. If you leave out the folder, nmClean scans your home folder.
@@ -69,7 +70,8 @@ Use the same folder and options for all three steps. If you leave out the folder
 | `-m, --min-size MB` | Only `node_modules` of at least MB megabytes |
 | `-n, --top N` | Rows to print in the terminal report (default 25, `0` for all) |
 | `-e, --edit` | Open the review file in your editor (scans first if needed) |
-| `-d, --delete` | Delete what the review file lists |
+| `-d, --delete` | Move what the review file lists to the Trash |
+| `--permanent` | With `--delete`: delete permanently instead (no undo, frees space right away) |
 | `-y, --yes` | Skip the "type yes" confirmation |
 | `-f, --file PATH` | Where to save the review file (default: `ROOT/nmclean-review.txt`) |
 | `--include-hidden` | Also scan hidden folders (see below) |
@@ -112,6 +114,8 @@ Before deleting each folder, nmClean also checks that it's still there and isn't
 
 ## Before you delete
 
+- **The Trash needs a `trash` command.** macOS 14 and later have one built in. On older macOS, run `brew install trash`. On Linux, nmClean uses `gio trash` (most desktops) or `trash-put` from trash-cli. If none is found, nmClean stops before deleting anything; use `--permanent` instead.
+- **Empty the Trash to get the space back.** Until you do, the folders still take up disk space.
 - **Run `npm install` to get dependencies back.** The same goes for `yarn`, `pnpm install` and `bun install`.
 - **Very old projects may need an older Node.** Native modules (`node-gyp`, old `node-sass`) can fail to build on a newer version. Keep those projects' `node_modules`, or note which Node version they use.
 - **Commit your `patch-package` patches.** If you use patch-package, make sure the `patches/` folder is committed, so your edits come back after `npm install`.

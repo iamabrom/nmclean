@@ -4,6 +4,16 @@ All notable changes to nmClean are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-23
+
+### Changed
+- `--delete` now moves folders to the Trash instead of deleting them, so they
+  can be put back. It uses `trash` (built into macOS 14+), `gio trash` or
+  `trash-put`, and stops before deleting anything if none is installed.
+
+### Added
+- `--permanent`, used with `--delete`, deletes permanently as before.
+
 ## [1.0.1] - 2026-12-17
 
 ### Fixed

@@ -12,6 +12,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 NMCLEAN="$HERE/../bin/nmclean"
 PASS=0
 FAIL=0
+ORIG_PATH="$PATH"
 
 ok()   { PASS=$((PASS + 1)); printf '  \033[32mok\033[0m   %s\n' "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf '  \033[31mFAIL\033[0m %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | sed 's/^/       /'; }
@@ -38,6 +39,18 @@ setup() {
   export HOME="$T"
   unset NMCLEAN_FILE VISUAL
   export EDITOR=cat
+  # Fake `trash` command, first on PATH, so tests never touch the real Trash
+  # and behave the same everywhere. It moves its argument into $T/.Trash, or
+  # does nothing and fails when FAKE_TRASH_FAIL=1.
+  mkdir -p "$T/fakebin"
+  cat > "$T/fakebin/trash" <<'SH'
+#!/bin/sh
+[ "${FAKE_TRASH_FAIL:-0}" = 1 ] && exit 1
+mkdir -p "$HOME/.Trash" && mv "$1" "$(mktemp -d "$HOME/.Trash/item.XXXXXX")/"
+SH
+  chmod +x "$T/fakebin/trash"
+  export PATH="$T/fakebin:$ORIG_PATH"
+  unset FAKE_TRASH_FAIL
   make_project "$T/code/old app"  3000000 400 yarn.lock
   make_project "$T/code/mid"      2000000 120 package-lock.json
   make_project "$T/code/a | odd"  1500000 200
@@ -112,6 +125,26 @@ check "project outside filter is kept"        has_nm fresh
 check "package.json left alone"               test -f "$T/code/old app/package.json"
 check "reports kept count"                    grep -q "1 commented-out" <<<"$out"
 check "review file replaced by a record"      bash -c "[ ! -f '$T/code/nmclean-review.txt' ] && ls '$T/code'/nmclean-deleted-*.txt"
+check "deleted folders are in the Trash"      bash -c "[ \$(ls '$T/.Trash' | wc -l) -eq 2 ]"
+check "says to empty the Trash"               grep -q "Empty the Trash" <<<"$out"
+teardown
+
+# --- delete --permanent ---
+setup
+"$NMCLEAN" ~/code --older-than 90 >/dev/null 2>&1
+out="$("$NMCLEAN" ~/code --older-than 90 --delete --permanent --yes 2>&1)"
+check "--permanent removes listed project"    bash -c "[ ! -d '$T/code/old app/node_modules' ]"
+check "--permanent skips the Trash"           bash -c "[ ! -d '$T/.Trash' ]"
+check "--permanent reports space freed"       grep -q "freed about" <<<"$out"
+check "--permanent without --delete refuses"  bash -c "! '$NMCLEAN' ~/code --permanent"
+teardown
+
+# --- safety: Trash command fails ---
+setup
+"$NMCLEAN" ~/code --older-than 90 >/dev/null 2>&1
+out="$(FAKE_TRASH_FAIL=1 "$NMCLEAN" ~/code --older-than 90 --delete --yes 2>&1)"
+check "reports a failed move to the Trash"    grep -q "FAILED" <<<"$out"
+check "...and leaves the folder in place"     has_nm "old app"
 teardown
 
 # --- safety: mismatched settings ---

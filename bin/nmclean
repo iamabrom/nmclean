@@ -8,7 +8,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.2"
+VERSION="1.1.0"
 
 # ---------- defaults ----------
 ROOT="$HOME"
@@ -19,6 +19,7 @@ MIN_MB=0
 TOP=25
 ASSUME_YES=0
 PERMANENT=0
+FILTERS_GIVEN=0   # 1 if --older-than, --min-size or --include-hidden was given
 INCLUDE_HIDDEN=0
 
 usage() {
@@ -54,9 +55,10 @@ WORKFLOW
      Put # in front of any project you want to keep, then save.
   3. nmclean ~/code --older-than 90 --delete
 
---delete never scans again: it deletes exactly what's left in the file.
-It stops without deleting anything if the settings differ from the ones
-used to build the file, or if any line in the file looks wrong.
+--edit and --delete don't need the scan options again: they use the review
+file in ROOT (or --file). --delete never scans: it shows when the file was
+made and with which options, then deletes exactly what's left in it. It
+stops without deleting anything if any line in the file looks wrong.
 
 Folders go to the Trash, so you can put them back. The disk space is
 freed only when you empty the Trash. Use --permanent to skip the Trash.
@@ -76,9 +78,9 @@ while [ $# -gt 0 ]; do
     -e|-edit|--edit) MODE="edit" ;;
     -y|--yes) ASSUME_YES=1 ;;
     --permanent) PERMANENT=1 ;;
-    --include-hidden) INCLUDE_HIDDEN=1 ;;
-    -o|--older-than) shift; is_int "${1:-}" || die "--older-than needs a number of days"; OLDER_DAYS="$1" ;;
-    -m|--min-size)   shift; is_int "${1:-}" || die "--min-size needs a number of MB"; MIN_MB="$1" ;;
+    --include-hidden) INCLUDE_HIDDEN=1; FILTERS_GIVEN=1 ;;
+    -o|--older-than) shift; is_int "${1:-}" || die "--older-than needs a number of days"; OLDER_DAYS="$1"; FILTERS_GIVEN=1 ;;
+    -m|--min-size)   shift; is_int "${1:-}" || die "--min-size needs a number of MB"; MIN_MB="$1"; FILTERS_GIVEN=1 ;;
     -n|--top)        shift; is_int "${1:-}" || die "--top needs a number"; TOP="$1" ;;
     -f|--file)       shift; [ -n "${1:-}" ] || die "--file needs a path"; REVIEW_FILE="$1" ;;
     -*) die "unknown option: $1 (try --help)" ;;
@@ -97,7 +99,7 @@ ROOT="$(cd "$ROOT" && pwd -P)"
 HOME_REAL="$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
 [ -n "$REVIEW_FILE" ] || REVIEW_FILE="$ROOT/nmclean-review.txt"
 
-# Settings of this run, stored in the file so --delete can check them.
+# Settings of this run, stored in the file so --edit and --delete can show them.
 SIGNATURE="root=$ROOT older=$OLDER_DAYS min=$MIN_MB hidden=$INCLUDE_HIDDEN"
 
 # ---------- helpers ----------
@@ -137,15 +139,26 @@ expand_path() {  # ~ back to $HOME
   esac
 }
 
-same_cmd() {  # the command line that reproduces these settings
+file_cmd() {  # the shortest command line that finds this review file
   local cmd="nmclean"
   [ "$ROOT" != "$HOME_REAL" ] && cmd="$cmd $(pretty_path "$ROOT")"
-  [ "$OLDER_DAYS" -gt 0 ] && cmd="$cmd --older-than $OLDER_DAYS"
-  [ "$MIN_MB" -gt 0 ] && cmd="$cmd --min-size $MIN_MB"
-  [ "$INCLUDE_HIDDEN" -eq 1 ] && cmd="$cmd --include-hidden"
   [ -n "${NMCLEAN_FILE:-}" ] || [ "$REVIEW_FILE" = "$ROOT/nmclean-review.txt" ] \
     || cmd="$cmd --file $(pretty_path "$REVIEW_FILE")"
   printf '%s' "$cmd"
+}
+
+describe_settings() {  # "root=/x older=90 min=0 hidden=0" -> readable text
+  local root older min hidden text
+  root=$(printf '%s' "$1" | sed -n 's/^root=\(.*\) older=.*/\1/p')
+  older=$(printf '%s' "$1" | sed -n 's/.* older=\([0-9]*\).*/\1/p')
+  min=$(printf '%s' "$1" | sed -n 's/.* min=\([0-9]*\).*/\1/p')
+  hidden=$(printf '%s' "$1" | sed -n 's/.* hidden=\([0-9]*\).*/\1/p')
+  [ -n "$root" ] || { printf 'unknown (no settings line in the file)'; return; }
+  text="$(pretty_path "$root")"
+  [ "${older:-0}" -gt 0 ] && text="$text, untouched $older+ days"
+  [ "${min:-0}" -gt 0 ] && text="$text, at least $min MB"
+  [ "${hidden:-0}" -eq 1 ] && text="$text, hidden folders included"
+  printf '%s' "$text"
 }
 
 # One line of the review file:  PROJECT | SIZE | UNTOUCHED | LOCK
@@ -232,7 +245,7 @@ do_report() {
     echo "#"
     echo "# Every project listed below will have its node_modules folder DELETED"
     echo "# when you run:"
-    echo "#     $(same_cmd) --delete"
+    echo "#     $(file_cmd) --delete"
     echo "#"
     echo "# To KEEP a project, put # at the start of its line (or delete the line)."
     echo "# Don't change the columns: if any line looks wrong, nmclean stops"
@@ -284,9 +297,9 @@ do_report() {
   echo
   echo "Review file: $(pretty_path "$REVIEW_FILE")"
   echo "  Put # in front of any project you want to keep. To open it:"
-  echo "    $(same_cmd) --edit"
+  echo "    $(file_cmd) --edit"
   echo "  Then delete everything still listed:"
-  echo "    $(same_cmd) --delete"
+  echo "    $(file_cmd) --delete"
 }
 
 # ---------- edit ----------
@@ -306,11 +319,13 @@ do_edit() {
     echo "No review file yet, scanning first."
     do_report
     [ -f "$REVIEW_FILE" ] || exit 0
-  else
+  elif [ "$FILTERS_GIVEN" -eq 1 ]; then
+    # Only rescan when the user asked for different scan options on purpose;
+    # plain --edit always opens the existing file, keeping their # marks.
     local sig
     sig=$(sed -n 's/^# settings: //p' "$REVIEW_FILE")
     if [ "$sig" != "$SIGNATURE" ]; then
-      echo "The review file was built with different settings, scanning again."
+      echo "The review file was built with different options, scanning again."
       do_report
       [ -f "$REVIEW_FILE" ] || exit 0
     fi
@@ -345,15 +360,14 @@ remove_folder() {
 do_delete() {
   [ -f "$REVIEW_FILE" ] || die "no review file at $(pretty_path "$REVIEW_FILE"). Run without --delete first."
 
+  # No need to repeat the scan options: the file's own list is what gets
+  # deleted. Show when and how it was made, so the user can check it's the
+  # right one before typing yes.
   local sig created
   sig=$(sed -n 's/^# settings: //p' "$REVIEW_FILE")
   created=$(sed -n 's/^# Created \([^:]*:[0-9]*\).*/\1/p' "$REVIEW_FILE")
-  if [ "$sig" != "$SIGNATURE" ]; then
-    echo "nmclean: the review file was built with different settings:" >&2
-    echo "  file:     ${sig:-(settings line missing)}" >&2
-    echo "  this run: $SIGNATURE" >&2
-    die "use the same settings as the report, or run the report again."
-  fi
+  [ "$FILTERS_GIVEN" -eq 1 ] && \
+    echo "Note: --older-than, --min-size and --include-hidden don't apply to --delete. It uses the list in the review file."
 
   # Pass 1: read and check every line before touching anything.
   local lineno=0 bad=0 count=0 total=0 kept=0 line
@@ -391,7 +405,10 @@ do_delete() {
     find_trash_cmd || die "no Trash command found (looked for trash, gio and trash-put). Install one, or use --permanent to delete without the Trash. Nothing was deleted."
   fi
 
-  echo "Review file from $created: $count node_modules folders to delete, about $(human "$total")."
+  echo "Review file: $(pretty_path "$REVIEW_FILE")"
+  echo "  Created:  ${created:-unknown}"
+  echo "  Scan of:  $(describe_settings "$sig")"
+  echo "$count node_modules folders to delete, about $(human "$total")."
   [ "$kept" -gt 0 ] && echo "($kept commented-out project(s) will be kept.)"
   if [ "$ASSUME_YES" -eq 0 ]; then
     printf "%s Type 'yes' to continue: " "$question"

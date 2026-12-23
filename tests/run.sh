@@ -117,13 +117,15 @@ teardown
 setup
 "$NMCLEAN" ~/code --older-than 90 >/dev/null 2>&1
 comment_out mid
-out="$("$NMCLEAN" ~/code --older-than 90 --delete --yes 2>&1)"
+out="$("$NMCLEAN" ~/code --delete --yes 2>&1)"
 check "delete removes listed project"         bash -c "[ ! -d '$T/code/old app/node_modules' ]"
 check "delete removes project with | in name" bash -c "[ ! -d '$T/code/a | odd/node_modules' ]"
 check "commented-out project is kept"         has_nm mid
 check "project outside filter is kept"        has_nm fresh
 check "package.json left alone"               test -f "$T/code/old app/package.json"
 check "reports kept count"                    grep -q "1 commented-out" <<<"$out"
+check "shows when the review file was made"   grep -q "Created: " <<<"$out"
+check "shows the options of the scan"         grep -q "untouched 90+ days" <<<"$out"
 check "review file replaced by a record"      bash -c "[ ! -f '$T/code/nmclean-review.txt' ] && ls '$T/code'/nmclean-deleted-*.txt"
 check "deleted folders are in the Trash"      bash -c "[ \$(ls '$T/.Trash' | wc -l) -eq 2 ]"
 check "says to empty the Trash"               grep -q "Empty the Trash" <<<"$out"
@@ -132,7 +134,7 @@ teardown
 # --- delete --permanent ---
 setup
 "$NMCLEAN" ~/code --older-than 90 >/dev/null 2>&1
-out="$("$NMCLEAN" ~/code --older-than 90 --delete --permanent --yes 2>&1)"
+out="$("$NMCLEAN" ~/code --delete --permanent --yes 2>&1)"
 check "--permanent removes listed project"    bash -c "[ ! -d '$T/code/old app/node_modules' ]"
 check "--permanent skips the Trash"           bash -c "[ ! -d '$T/.Trash' ]"
 check "--permanent reports space freed"       grep -q "freed about" <<<"$out"
@@ -142,16 +144,29 @@ teardown
 # --- safety: Trash command fails ---
 setup
 "$NMCLEAN" ~/code --older-than 90 >/dev/null 2>&1
-out="$(FAKE_TRASH_FAIL=1 "$NMCLEAN" ~/code --older-than 90 --delete --yes 2>&1)"
+out="$(FAKE_TRASH_FAIL=1 "$NMCLEAN" ~/code --delete --yes 2>&1)"
 check "reports a failed move to the Trash"    grep -q "FAILED" <<<"$out"
 check "...and leaves the folder in place"     has_nm "old app"
 teardown
 
-# --- safety: mismatched settings ---
+# --- --delete with scan options ---
 setup
 "$NMCLEAN" ~/code --older-than 90 >/dev/null 2>&1
-check "refuses when settings differ" bash -c "! '$NMCLEAN' ~/code --delete --yes"
-check "...and deletes nothing"       has_nm "old app"
+out="$("$NMCLEAN" ~/code --older-than 1 --delete --yes 2>&1)"
+check "--delete notes that scan options don't apply" grep -q "don't apply to --delete" <<<"$out"
+check "...and still uses the review file's list"     has_nm fresh
+teardown
+
+# --- --edit keeps the reviewed file ---
+setup
+"$NMCLEAN" ~/code --older-than 90 >/dev/null 2>&1
+comment_out mid
+out="$(EDITOR=true "$NMCLEAN" ~/code --edit 2>&1)"
+check "--edit without options doesn't scan again" bash -c "! grep -q 'scanning again' <<<'$out'"
+check "...and keeps the # marks"                  grep -q '^# ~/code/mid ' "$T/code/nmclean-review.txt"
+"$NMCLEAN" ~/code --older-than 1 >/dev/null 2>&1
+out="$(EDITOR=true "$NMCLEAN" ~/code --older-than 90 --edit 2>&1)"
+check "--edit with different options scans again"  grep -q "scanning again" <<<"$out"
 teardown
 
 # --- safety: unreadable line ---

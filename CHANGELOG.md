@@ -4,6 +4,16 @@ All notable changes to nmClean are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-23
+
+### Changed
+- `--delete` no longer needs the scan options again: `nmclean --delete` is
+  enough. Before deleting, it shows when the review file was made and which
+  options the scan used, so you can check it's the right file.
+- `--edit` without options opens the existing review file. Before, it scanned
+  again and replaced the file (losing your `#` marks) when the options didn't
+  match. It still scans again if you give different options on purpose.
+
 ## [1.0.2] - 2026-12-23
 
 ### Changed
